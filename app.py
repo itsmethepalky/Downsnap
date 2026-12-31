@@ -1,191 +1,119 @@
-import os
-import instaloader
-import datetime
-import requests
-from flask import Flask, Response, render_template_string, request, jsonify, render_template, send_file, abort, send_from_directory, redirect, url_for, make_response
-from io import BytesIO
-from flask_talisman import Talisman 
-from supabase import create_client, Client
-import re
-import unicodedata
-from werkzeug.utils import secure_filename
-import uuid
 
-app = Flask(__name__, static_url_path='/static')
+import os
+import re
+import uuid
+import logging
+import datetime
+import unicodedata
+from io import BytesIO
+from urllib.parse import urlparse
+from urllib.parse import quote
+from xml.sax.saxutils import escape
+
+import requests
+import instaloader
+
+from flask import (
+    Flask, jsonify, render_template, render_template_string,
+    request, send_file, abort, send_from_directory,
+    redirect, url_for, make_response
+)
+
+from flask_talisman import Talisman
+from supabase import create_client, Client
+from werkzeug.utils import secure_filename
+
+
+# ============================================================
+# APPLICATION CONFIGURATION
+# ============================================================
+
+app = Flask(__name__, static_url_path="/static")
+
+app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024
 
 BASE_URL = "https://www.downsnap.online"
 
-SITEMAP_HTML = """
-<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
-<title>Sitemap - Downsnap</title>
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("Downsnap")
 
-<style>
-/* ================= RESET ================= */
-* {
-    margin: 0;
-    padding: 0;
-    box-sizing: border-box;
+
+# ============================================================
+# SUPABASE CONFIGURATION
+# ============================================================
+
+SUPABASE_URL = os.environ.get("SUPABASE_URL")
+SUPABASE_KEY = os.environ.get("SUPABASE_KEY")
+
+if not SUPABASE_URL or not SUPABASE_KEY:
+    raise RuntimeError(
+        "Set SUPABASE_URL and SUPABASE_KEY environment variables."
+    )
+
+supabase: Client = create_client(
+    SUPABASE_URL,
+    SUPABASE_KEY
+)
+
+
+# ============================================================
+# INSTAGRAM CONFIGURATION
+# ============================================================
+
+L = instaloader.Instaloader(
+    quiet=False,
+    download_pictures=False,
+    download_videos=False,
+    download_video_thumbnails=False,
+    save_metadata=False,
+    compress_json=False
+)
+
+# Optional: Instagram authenticated session.
+# Set these environment variables only if you have a valid
+# Instagram session and are authorized to use it.
+
+INSTAGRAM_USERNAME = os.environ.get("INSTAGRAM_USERNAME")
+INSTAGRAM_SESSIONID = os.environ.get("INSTAGRAM_SESSIONID")
+
+if INSTAGRAM_USERNAME and INSTAGRAM_SESSIONID:
+    try:
+        L.context.load_sessionid(
+            INSTAGRAM_USERNAME,
+            INSTAGRAM_SESSIONID
+        )
+        logger.info("Instagram session loaded.")
+    except Exception:
+        logger.exception("Could not load Instagram session.")
+
+
+# ============================================================
+# UPLOAD CONFIGURATION
+# ============================================================
+
+app.config["UPLOAD_FOLDER"] = "static/uploads"
+
+app.config["ALLOWED_EXTENSIONS"] = {
+    "png", "jpg", "jpeg", "gif"
 }
 
-body {
-    font-family:'Poppins',sans-serif;
-    background:#0f172a;
-    color:#fff;
-}
+os.makedirs(
+    app.config["UPLOAD_FOLDER"],
+    exist_ok=True
+)
 
-/* ================= NAV ================= */
-nav {
-    display:flex;
-    justify-content:space-between;
-    align-items:center;
-    padding:20px 8%;
-    background: rgba(255,255,255,0.05);
-    backdrop-filter: blur(10px);
-}
 
-.logo {
-    color:#38bdf8;
-    font-weight:bold;
-    font-size:22px;
-}
+def allowed_file(filename):
+    return (
+        "." in filename
+        and filename.rsplit(".", 1)[1].lower()
+        in app.config["ALLOWED_EXTENSIONS"]
+    )
 
-nav ul {
-    display:flex;
-    list-style:none;
-    gap:20px;
-}
 
-nav a {
-    color:#cbd5f5;
-    text-decoration:none;
-    transition:0.3s;
-}
-
-nav a:hover {
-    color:#38bdf8;
-}
-
-/* ================= HEADER ================= */
-.header {
-    text-align:center;
-    margin-top:40px;
-}
-
-.header h1 {
-    font-size:38px;
-    background:linear-gradient(90deg,#38bdf8,#818cf8);
-    -webkit-background-clip:text;
-    -webkit-text-fill-color:transparent;
-}
-
-/* ================= CONTAINER ================= */
-.container {
-    max-width:800px;
-    margin:40px auto;
-    padding:0 15px;
-}
-
-/* ================= SECTION TITLE ================= */
-h2 {
-    margin:25px 0 10px;
-    color:#94a3b8;
-}
-
-/* ================= CARD FIX ================= */
-.item {
-    margin:12px 0;
-}
-
-/* 🔥 FULL CLICKABLE CARD */
-.item a.link {
-    display:block;
-    width:100%;
-    background:rgba(255,255,255,0.05);
-    padding:16px;
-    border-radius:12px;
-    color:#38bdf8;
-    text-decoration:none;
-    transition:0.3s ease;
-    box-shadow: 0 5px 20px rgba(0,0,0,0.2);
-}
-
-/* HOVER EFFECT */
-.item a.link:hover {
-    background:rgba(56,189,248,0.15);
-    transform:translateY(-3px);
-    box-shadow: 0 10px 30px rgba(0,0,0,0.4);
-}
-
-/* ================= FOOTER ================= */
-footer {
-    text-align:center;
-    margin:40px 0;
-    color:#64748b;
-}
-
-/* ================= RESPONSIVE ================= */
-@media(max-width:600px) {
-    nav {
-        flex-direction:column;
-        gap:10px;
-    }
-
-    .header h1 {
-        font-size:28px;
-    }
-}
-</style>
-
-</head>
-
-<body>
-
-<nav>
-<div class="logo">Downsnap</div>
-<ul>
-<li><a href="/">Home</a></li>
-<li><a href="/about">About</a></li>
-<li><a href="/contact">Contact</a></li>
-</ul>
-</nav>
-
-<div class="header">
-    <h1>Downsnap Sitemap</h1>
-</div>
-
-<div class="container">
-
-<h2>Main Pages</h2>
-{% for page in pages %}
-    <div class="item">
-        <a class="link" href="{{ request.host_url.rstrip('/') + url_for(page.endpoint) }}">
-            {{ page.name }}
-        </a>
-    </div>
-{% endfor %}
-
-<h2>Blogs</h2>
-{% for blog in blogs %}
-    <div class="item">
-        <a class="link" href="{{ request.host_url.rstrip('/') }}/blog/{{ blog['slug'] }}">
-            {{ blog['title'] }} <!-- Display the blog title here -->
-        </a>
-    </div>
-{% endfor %}
-
-</div>
-
-<footer>
-© 2026 Downsnap. All rights reserved.
-</footer>
-
-</body>
-</html>
-"""
+# ============================================================
+# CONTENT SECURITY POLICY
+# ============================================================
 
 csp = {
     "default-src": ["'self'"],
@@ -246,400 +174,1121 @@ csp = {
         "https://fonts.gstatic.com"
     ]
 }
-talisman = Talisman(app, content_security_policy=csp, force_https=False)
 
-# Apply Flask-Talisman with HSTS settings
+talisman = Talisman(
+    app,
+    content_security_policy=csp,
+    force_https=False
+)
 
-# Supabase Configuration
-SUPABASE_URL = "https://onhxdgkdgnrraaddhzkr.supabase.co"
-SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im9uaHhkZ2tkZ25ycmFhZGRoemtyIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzQxNjUzNDMsImV4cCI6MjA4OTc0MTM0M30.uKlYaR1OUkuVUOKuD9LgsBzyG6jVxrIr5WffzeXqht4"
-supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
-# Upload folder for images
-app.config['UPLOAD_FOLDER'] = "static/uploads"
-app.config['ALLOWED_EXTENSIONS'] = {'png', 'jpg', 'jpeg', 'gif'}
-os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
+# ============================================================
+# HELPER FUNCTIONS
+# ============================================================
 
 def slugify(text):
-    text = unicodedata.normalize('NFKD', text).encode('ascii', 'ignore').decode('ascii')
-    text = re.sub(r'[^\w\s-]', '', text).strip().lower()
-    text = re.sub(r'[-\s]+', '-', text)
+    text = unicodedata.normalize(
+        "NFKD", text
+    ).encode("ascii", "ignore").decode("ascii")
+
+    text = re.sub(
+        r"[^\w\s-]", "", text
+    ).strip().lower()
+
+    text = re.sub(
+        r"[-\s]+", "-", text
+    )
+
     return text
 
-# Function to check allowed file types
-def allowed_file(filename):
-    return '.' in filename and filename.rsplit('.', 1)[1].lower() in app.config['ALLOWED_EXTENSIONS']
 
-# Create an instance of the Instaloader class
-L = instaloader.Instaloader()
+def get_instagram_shortcode(url):
 
-@app.before_request
-def enforce_https_and_www():
-    if app.debug:
-        return
-
-    exempt_paths = ['/robots.txt', '/sitemap.xml', '/favicon.ico', '/ads.txt']
-    if request.path in exempt_paths:
-        return
-
-    host = request.host.replace("www.", "")
-    url = request.url
-
-    if not request.is_secure or not request.host.startswith("www."):
-        return redirect(
-            "https://www." + host + request.full_path,
-            code=301
-        )
-        
-def extract_instagram_data(url):
     try:
-        # Use instaloader to get the post from the URL
-        shortcode = url.split("/")[-2]
-        post = instaloader.Post.from_shortcode(L.context, shortcode)
-        
-        # Initialize a list for media items
+        parsed = urlparse(url)
+
+        if parsed.scheme not in ("http", "https"):
+            return None
+
+        hostname = (parsed.hostname or "").lower()
+
+        if hostname not in (
+            "instagram.com",
+            "www.instagram.com",
+        ):
+            return None
+
+        match = re.search(
+            r"/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)",
+            parsed.path
+        )
+
+        if not match:
+            return None
+
+        return match.group(1)
+
+    except Exception:
+        return None
+
+
+# ============================================================
+# INSTAGRAM MEDIA EXTRACTION
+# ============================================================
+
+def extract_instagram_data(url):
+
+    try:
+
+        shortcode = get_instagram_shortcode(url)
+
+        if not shortcode:
+            logger.warning("Invalid Instagram URL: %s", url)
+            return None
+
+        logger.info(
+            "Fetching Instagram post: %s",
+            shortcode
+        )
+
+        post = instaloader.Post.from_shortcode(
+            L.context,
+            shortcode
+        )
+
         media_items = []
 
-        # Check if the post itself is a video or image
-        if post.is_video:
+        # ----------------------------------------------------
+        # CAROUSEL: MULTIPLE PHOTOS / VIDEOS
+        # ----------------------------------------------------
+
+        if post.typename == "GraphSidecar":
+
+            logger.info("Instagram carousel detected.")
+
+            for node in post.get_sidecar_nodes():
+
+                if node.is_video:
+
+                    media_items.append({
+                        "url": node.video_url,
+                        "type": "video"
+                    })
+
+                else:
+
+                    media_items.append({
+                        "url": node.display_url,
+                        "type": "image"
+                    })
+
+        # ----------------------------------------------------
+        # SINGLE VIDEO / REEL
+        # ----------------------------------------------------
+
+        elif post.is_video:
+
+            logger.info("Instagram video detected.")
+
             media_items.append({
                 "url": post.video_url,
                 "type": "video"
             })
+
+        # ----------------------------------------------------
+        # SINGLE IMAGE
+        # ----------------------------------------------------
+
         else:
-            # Make sure the image URL is accessible
+
+            logger.info("Instagram image detected.")
+
             media_items.append({
-                "url": post.url,  # Using post.url for the single post image
+                "url": post.url,
                 "type": "image"
             })
-        
-        # If the post contains a carousel (multiple images/videos)
-        for post_media in post.get_sidecar_nodes():
-            if post_media.is_video:
-                media_items.append({
-                    "url": post_media.video_url,  # Correctly access the video URL
-                    "type": "video"
-                })
-            else:
-                media_items.append({
-                    "url": post_media.display_url,  # Correctly access the image URL
-                    "type": "image"
-                })
+
+        if not media_items:
+            logger.warning("No media found.")
+            return None
+
+        logger.info(
+            "Successfully extracted %s media items.",
+            len(media_items)
+        )
 
         return media_items
 
-    except Exception as e:
-        print(f"Error: {e}")
+    except Exception:
+
+        logger.exception(
+            "Instagram extraction failed."
+        )
+
         return None
+
+
+# ============================================================
+# MEDIA URL VALIDATION
+# ============================================================
+
+def is_allowed_media_host(host):
+
+    if not host:
+        return False
+
+    host = host.lower().rstrip(".")
+
+    allowed_domains = (
+        "cdninstagram.com",
+        "fbcdn.net"
+    )
+
+    return any(
+        host == domain or host.endswith("." + domain)
+        for domain in allowed_domains
+    )
+
+
+# ============================================================
+# HTTPS / WWW REDIRECT
+# ============================================================
+
+# Intentionally do not force HTTPS here.
+# Configure canonical HTTPS redirects at your hosting provider.
+# This prevents Flask from unexpectedly redirecting POST requests.
+
+
+# ============================================================
+# HOME PAGE
+# ============================================================
 
 @app.route("/")
 def home():
-    return render_template("index.html", title="Downsnap", content_title="Check out Downsnap")
+
+    return render_template(
+        "index.html",
+        title="Downsnap",
+        content_title="Check out Downsnap"
+    )
+
+
+# ============================================================
+# API HEALTH CHECK
+# ============================================================
+
+@app.route("/api/health", methods=["GET"])
+def api_health():
+
+    return jsonify({
+        "status": "ok",
+        "service": "Downsnap API",
+        "time": datetime.datetime.now(
+            datetime.timezone.utc
+        ).isoformat()
+    })
+
+
+# ============================================================
+# INSTAGRAM DOWNLOAD API
+# ============================================================
 
 @app.route("/download", methods=["POST"])
 def download():
-    data = request.get_json()
-    url = data.get("url")
 
-    if not url:
-        return jsonify({"error": "URL is required"}), 400
+    try:
 
-    media_data = extract_instagram_data(url)
-    if not media_data:
-        return jsonify({"error": "Unable to fetch media"}), 400
+        data = request.get_json(silent=True) or {}
 
-    return jsonify({"media": media_data})
+        url = data.get("url", "")
+
+        if not isinstance(url, str):
+            return jsonify({
+                "error": "Invalid URL format."
+            }), 400
+
+        url = url.strip()
+
+        if not url:
+            return jsonify({
+                "error": "Instagram URL is required."
+            }), 400
+
+        shortcode = get_instagram_shortcode(url)
+
+        if not shortcode:
+            return jsonify({
+                "error": "Please enter a valid Instagram post or Reel URL."
+            }), 400
+
+        media_data = extract_instagram_data(url)
+
+        if not media_data:
+
+            return jsonify({
+                "success": False,
+                "error": (
+                    "Unable to fetch Instagram media. "
+                    "The post may be private, unavailable, "
+                    "or Instagram may be blocking the request."
+                )
+            }), 400
+
+        return jsonify({
+            "success": True,
+            "media": media_data
+        }), 200
+
+    except Exception:
+
+        logger.exception("Download API failed.")
+
+        return jsonify({
+            "success": False,
+            "error": "An internal server error occurred."
+        }), 500
+
+
+# ============================================================
+# DOWNLOAD MEDIA FILE
+# ============================================================
 
 @app.route("/download-file", methods=["GET"])
 def download_file():
-    media_url = request.args.get("url")
+
+    media_url = request.args.get("url", "").strip()
+
     if not media_url:
-        return jsonify({"error": "Media URL is required"}), 400
+
+        return jsonify({
+            "error": "Media URL is required."
+        }), 400
 
     try:
-        # Send a HEAD request to get the content headers without downloading the whole file
-        response = requests.head(media_url, allow_redirects=True)
-        response.raise_for_status()
 
-        # Get the content type from headers
-        content_type = response.headers.get('Content-Type', '').lower()
+        parsed = urlparse(media_url)
 
-        # Get the current date and time for the filename
-        now = datetime.datetime.now()
-        timestamp = now.strftime("%Y-%m-%d_%H-%M-%S")  # Format: YYYY-MM-DD_HH-MM-SS
+        if (
+            parsed.scheme != "https"
+            or not is_allowed_media_host(parsed.hostname)
+        ):
 
-        # Extract the file extension based on the media type
-        filename = f"Downsnap-{timestamp}"
-        
-        # Check the content type to determine if it's a video or an image
-        if 'video' in content_type:  # It's a video
-            filename += ".mp4"
-            mimetype = 'video/mp4'
-        elif 'image' in content_type:  # It's an image
-            filename += ".jpg"
-            mimetype = 'image/jpeg'
-        else:
-            # Handle cases where content type is unknown
-            return jsonify({"error": "Unsupported content type"}), 400
+            return jsonify({
+                "error": "Invalid media URL."
+            }), 400
 
-        # Download the media using requests (either image or video)
-        response = requests.get(media_url, stream=True)
-        response.raise_for_status()
+        # Follow redirects manually and validate every destination.
+        response = None
 
-        # Serve the file as an attachment
+        with requests.Session() as session:
+
+            session.max_redirects = 5
+
+            current_url = media_url
+
+            for _ in range(6):
+
+                parsed = urlparse(current_url)
+
+                if (
+                    parsed.scheme != "https"
+                    or not is_allowed_media_host(parsed.hostname)
+                ):
+                    return jsonify({
+                        "error": "Untrusted media destination."
+                    }), 400
+
+                response = session.get(
+                    current_url,
+                    stream=True,
+                    timeout=(15, 60),
+                    allow_redirects=False,
+                    headers={
+                        "User-Agent": (
+                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                            "AppleWebKit/537.36 Chrome/131.0 Safari/537.36"
+                        )
+                    }
+                )
+
+                if response.is_redirect or response.is_permanent_redirect:
+
+                    next_url = response.headers.get("Location")
+
+                    response.close()
+
+                    if not next_url:
+                        return jsonify({
+                            "error": "Invalid media redirect."
+                        }), 400
+
+                    from urllib.parse import urljoin
+                    current_url = urljoin(current_url, next_url)
+                    continue
+
+                response.raise_for_status()
+                break
+
+            else:
+                return jsonify({
+                    "error": "Too many media redirects."
+                }), 400
+
+            content_type = response.headers.get(
+                "Content-Type", ""
+            ).split(";")[0].lower()
+
+            if content_type not in (
+                "video/mp4",
+                "video/quicktime",
+                "image/jpeg",
+                "image/png",
+                "image/webp",
+                "image/gif"
+            ):
+
+                response.close()
+
+                return jsonify({
+                    "error": "Unsupported media type."
+                }), 400
+
+            extension_map = {
+                "video/mp4": ".mp4",
+                "video/quicktime": ".mov",
+                "image/jpeg": ".jpg",
+                "image/png": ".png",
+                "image/webp": ".webp",
+                "image/gif": ".gif"
+            }
+
+            extension = extension_map[content_type]
+
+            filename = (
+                "Downsnap-"
+                + datetime.datetime.now().strftime(
+                    "%Y-%m-%d_%H-%M-%S"
+                )
+                + extension
+            )
+
+            file_buffer = BytesIO()
+            total_size = 0
+            max_size = 250 * 1024 * 1024
+
+            try:
+
+                for chunk in response.iter_content(
+                    chunk_size=1024 * 1024
+                ):
+
+                    if not chunk:
+                        continue
+
+                    total_size += len(chunk)
+
+                    if total_size > max_size:
+
+                        return jsonify({
+                            "error": "Media exceeds the 250 MB limit."
+                        }), 413
+
+                    file_buffer.write(chunk)
+
+            finally:
+                response.close()
+
+        file_buffer.seek(0)
+
         return send_file(
-            BytesIO(response.content),
+            file_buffer,
             as_attachment=True,
             download_name=filename,
-            mimetype=mimetype
+            mimetype=content_type
         )
-    except Exception as e:
-        print(f"Error: {e}")
-        return jsonify({"error": "Failed to download the file"}), 500
 
-# Blog routes
+    except requests.RequestException:
+
+        logger.exception("Media download request failed.")
+
+        return jsonify({
+            "error": "Failed to download media from Instagram."
+        }), 502
+
+    except Exception:
+
+        logger.exception("Media download failed.")
+
+        return jsonify({
+            "error": "Failed to download the file."
+        }), 500
+
+
+# ============================================================
+# ADD BLOG
+# ============================================================
+
 @app.route("/add_blog", methods=["GET", "POST"])
 def add_blog():
+
     if request.method == "POST":
-        title = request.form.get("title", "").strip()
-        content = request.form.get("content", "").strip()
-        image_url = None
-        
-        # Generate the slug from title
+
+        title = request.form.get(
+            "title", ""
+        ).strip()
+
+        content = request.form.get(
+            "content", ""
+        ).strip()
+
+        if not title or not content:
+            return "Title and content are required.", 400
+
         slug = slugify(title)
 
-        # Handle uploaded image
+        if not slug:
+            return "Invalid blog title.", 400
+
+        image_url = None
+
         file = request.files.get("image")
-        if file and allowed_file(file.filename):
-            filename = secure_filename(f"{uuid.uuid4()}_{file.filename}")
-            file_path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
+
+        if file and file.filename and allowed_file(file.filename):
+
+            filename = secure_filename(
+                f"{uuid.uuid4()}_{file.filename}"
+            )
+
+            file_path = os.path.join(
+                app.config["UPLOAD_FOLDER"],
+                filename
+            )
+
             file.save(file_path)
 
-            # Upload to Supabase storage
-            with open(file_path, "rb") as f:
-                supabase.storage.from_("blog-images").upload(filename, f)
+            try:
 
-            image_url = f"{SUPABASE_URL}/storage/v1/object/public/blog-images/{filename}"
+                with open(file_path, "rb") as f:
 
-        # Insert blog into Supabase (with slug)
+                    supabase.storage.from_(
+                        "blog-images"
+                    ).upload(
+                        filename,
+                        f.read()
+                    )
+
+                image_url = (
+                    f"{SUPABASE_URL}/storage/v1/object/public/"
+                    f"blog-images/{filename}"
+                )
+
+            finally:
+
+                if os.path.exists(file_path):
+                    os.remove(file_path)
+
         supabase.table("blogs").insert({
+
             "title": title,
             "content": content,
             "image_url": image_url,
-            "slug": slug,  # Insert the slug
-            "date_posted": datetime.datetime.utcnow().isoformat()
+            "slug": slug,
+
+            "date_posted": datetime.datetime.now(
+                datetime.timezone.utc
+            ).isoformat()
+
         }).execute()
 
         return redirect(url_for("blog"))
 
     return render_template("add_blog.html")
 
-# Route to view all blogs
+
+# ============================================================
+# VIEW ALL BLOGS
+# ============================================================
+
 @app.route("/blog")
 def blog():
-    try:
-        blogs = supabase.table("blogs").select("*").order("date_posted", desc=True).execute()
-        return render_template("blog.html", blogs=blogs.data)
-    except Exception as e:
-        print("Supabase Error:", e)
-        return render_template("blog.html", blogs=[])
 
-# Route to edit a blog post
-# Edit Blog Route
+    try:
+
+        result = (
+            supabase.table("blogs")
+            .select("*")
+            .order("date_posted", desc=True)
+            .execute()
+        )
+
+        return render_template(
+            "blog.html",
+            blogs=result.data or []
+        )
+
+    except Exception:
+
+        logger.exception("Blog loading failed.")
+
+        return render_template(
+            "blog.html",
+            blogs=[]
+        )
+
+
+# ============================================================
+# EDIT BLOG
+# ============================================================
+
 @app.route("/blog/edit/<slug>", methods=["GET", "POST"])
 def edit_blog(slug):
-    # Fetch blog using slug
-    result = supabase.table("blogs").select("*").eq("slug", slug).execute()
+
+    result = (
+        supabase.table("blogs")
+        .select("*")
+        .eq("slug", slug)
+        .execute()
+    )
+
     if not result.data:
         return "Blog not found", 404
 
     blog = result.data[0]
 
     if request.method == "POST":
-        title = request.form.get("title", "").strip()
-        content = request.form.get("content", "").strip()
-        image_url = blog.get("image_url")
 
-        # Generate the new slug (in case title changes)
+        title = request.form.get(
+            "title", ""
+        ).strip()
+
+        content = request.form.get(
+            "content", ""
+        ).strip()
+
+        if not title or not content:
+            return "Title and content are required.", 400
+
         new_slug = slugify(title)
 
+        if not new_slug:
+            return "Invalid blog title.", 400
+
+        image_url = blog.get("image_url")
+
         file = request.files.get("image")
-        if file and allowed_file(file.filename):
-            filename = secure_filename(f"{uuid.uuid4()}_{file.filename}")
-            file_path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
+
+        if file and file.filename and allowed_file(file.filename):
+
+            filename = secure_filename(
+                f"{uuid.uuid4()}_{file.filename}"
+            )
+
+            file_path = os.path.join(
+                app.config["UPLOAD_FOLDER"],
+                filename
+            )
+
             file.save(file_path)
 
-            # Upload new image to Supabase
-            with open(file_path, "rb") as f:
-                supabase.storage.from_("blog-images").upload(filename, f)
+            try:
 
-            image_url = f"{SUPABASE_URL}/storage/v1/object/public/blog-images/{filename}"
+                with open(file_path, "rb") as f:
 
-        # Update Supabase
+                    supabase.storage.from_(
+                        "blog-images"
+                    ).upload(
+                        filename,
+                        f.read()
+                    )
+
+                image_url = (
+                    f"{SUPABASE_URL}/storage/v1/object/public/"
+                    f"blog-images/{filename}"
+                )
+
+            finally:
+
+                if os.path.exists(file_path):
+                    os.remove(file_path)
+
         supabase.table("blogs").update({
+
             "title": title,
             "content": content,
-            "slug": new_slug,  # Update the slug
+            "slug": new_slug,
             "image_url": image_url
+
         }).eq("slug", slug).execute()
 
         return redirect(url_for("blog"))
 
-    return render_template("edit_blog.html", blog=blog)
+    return render_template(
+        "edit_blog.html",
+        blog=blog
+    )
 
-# Route to delete a blog post
+
+# ============================================================
+# DELETE BLOG
+# ============================================================
+
 @app.route("/delete_blog/<slug>", methods=["POST"])
 def delete_blog(slug):
-    result = supabase.table("blogs").select("*").eq("slug", slug).execute()
+
+    result = (
+        supabase.table("blogs")
+        .select("*")
+        .eq("slug", slug)
+        .execute()
+    )
+
     if not result.data:
         return "Blog not found", 404
 
     blog = result.data[0]
 
-    # Delete image from Supabase storage if exists
     if blog.get("image_url"):
-        filename = blog["image_url"].split("/")[-1]
-        resp = supabase.storage.from_("blog-images").remove([filename])
-        if resp.get("error"):
-            print("Supabase Storage Delete Error:", resp["error"])
 
-    # Delete blog
-    supabase.table("blogs").delete().eq("slug", slug).execute()
+        filename = blog["image_url"].split("/")[-1]
+
+        try:
+
+            supabase.storage.from_(
+                "blog-images"
+            ).remove([filename])
+
+        except Exception:
+
+            logger.exception(
+                "Blog image deletion failed."
+            )
+
+    supabase.table("blogs").delete().eq(
+        "slug", slug
+    ).execute()
+
     return redirect(url_for("blog"))
 
-@app.route('/blog/<slug>', endpoint='view_blog')
+
+# ============================================================
+# VIEW SINGLE BLOG
+# ============================================================
+
+@app.route("/blog/<slug>", endpoint="view_blog")
 def view_blog(slug):
-    # Fetch blog using slug
-    result = supabase.table("blogs").select("*").eq("slug", slug).execute()
+
+    result = (
+        supabase.table("blogs")
+        .select("*")
+        .eq("slug", slug)
+        .execute()
+    )
+
     if not result.data:
         abort(404)
-    
-    blog = result.data[0]
-    return render_template('view_blog.html', blog=blog)
-# Additional static routes for SEO, contact, terms, etc.
-@app.route('/terms')
+
+    return render_template(
+        "view_blog.html",
+        blog=result.data[0]
+    )
+
+
+# ============================================================
+# STATIC PAGES
+# ============================================================
+
+@app.route("/terms")
 def terms():
-    return render_template('terms.html')
+    return render_template("terms.html")
 
-@app.route('/privacy')
+
+@app.route("/privacy")
 def privacy():
-    return render_template('privacy.html')
+    return render_template("privacy.html")
 
-@app.route('/app-ads.txt')
-def app_ads():
-    return send_from_directory('static', 'app-ads.txt', mimetype='text/plain')
 
-@app.route('/disclaimer')
+@app.route("/disclaimer")
 def disclaimer():
-    return render_template('disclaimer.html')
+    return render_template("disclaimer.html")
 
-@app.route('/about')
+
+@app.route("/about")
 def about():
-    return render_template('about.html')
-    
-@app.route('/contact')
+    return render_template("about.html")
+
+
+@app.route("/contact")
 def contact():
-    return render_template('contact.html')
+    return render_template("contact.html")
 
-@app.route('/thankyou')
+
+@app.route("/thankyou")
 def thankyou():
-    return render_template('thankyou.html')
+    return render_template("thankyou.html")
 
-@app.route('/robots.txt')
+
+@app.route("/amp")
+def amp_page():
+    return render_template("amp_index.html")
+
+
+@app.route("/app")
+def app_page():
+    return render_template("app.html")
+
+
+# ============================================================
+# ADS AND SEO FILES
+# ============================================================
+
+@app.route("/app-ads.txt")
+def app_ads():
+
+    return send_from_directory(
+        "static",
+        "app-ads.txt",
+        mimetype="text/plain"
+    )
+
+
+@app.route("/robots.txt")
 def robots_txt():
-    return send_from_directory('static', 'robots.txt', mimetype='text/plain')
 
-@app.route('/ads.txt')
+    return send_from_directory(
+        "static",
+        "robots.txt",
+        mimetype="text/plain"
+    )
+
+
+@app.route("/ads.txt")
 def ads_txt():
-    return send_from_directory('static', 'ads.txt', mimetype='text/plain')
 
-@app.route('/sitemap.xml', methods=['GET'])
+    return send_from_directory(
+        "static",
+        "ads.txt",
+        mimetype="text/plain"
+    )
+
+
+@app.route("/favicon.ico")
+def favicon():
+
+    return send_from_directory(
+        app.root_path,
+        "favicon.ico"
+    )
+
+
+@app.route("/logo.png")
+def logo():
+
+    return send_from_directory(
+        app.root_path,
+        "logo.png"
+    )
+
+
+# ============================================================
+# XML SITEMAP
+# ============================================================
+
+@app.route("/sitemap.xml", methods=["GET"])
 def sitemap_xml():
+
     urls = []
 
-    # Static pages
     static_pages = [
-        "home", "about", "contact", "terms", "privacy", "disclaimer"
+        "home",
+        "about",
+        "contact",
+        "terms",
+        "privacy",
+        "disclaimer"
     ]
+
     for endpoint in static_pages:
-        urls.append(f"{BASE_URL}{url_for(endpoint)}")
-    # Blogs with slugs
+
+        urls.append(
+            BASE_URL + url_for(endpoint)
+        )
+
     try:
-        response = supabase.table("blogs").select("slug").execute()
-        blogs_list = response.data if response.data else []
-        for blog in blogs_list:
-            # Use the slug in the URL
-            urls.append(f"{BASE_URL}/blog/{blog['slug']}")
-    except Exception as e:
-        print("Supabase Error:", e)
 
-    # Generate XML with correct declaration
-    xml_sitemap = '<?xml version="1.0" encoding="UTF-8"?>\n'
-    xml_sitemap += '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+        result = (
+            supabase.table("blogs")
+            .select("slug")
+            .execute()
+        )
+
+        for blog in result.data or []:
+
+            slug = quote(
+                blog["slug"],
+                safe="-_"
+            )
+
+            urls.append(
+                f"{BASE_URL}/blog/{slug}"
+            )
+
+    except Exception:
+
+        logger.exception("Sitemap blog loading failed.")
+
+    xml_sitemap = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+    ]
+
     for url in urls:
-        xml_sitemap += f'  <url><loc>{url}</loc></url>\n'
-    xml_sitemap += '</urlset>'
 
-    # Create a response object
-    response = make_response(xml_sitemap)
-    response.headers['Content-Type'] = 'application/xml'  # No charset
-    response.headers.pop('Content-Security-Policy', None)  # Remove CSP header
-    response.headers.pop('X-Frame-Options', None)         # Remove X-Frame-Options header
-    response.headers.pop('Permissions-Policy', None)      # Remove Permissions-Policy header
-    response.headers.pop('Referrer-Policy', None)         # Remove Referrer-Policy header
+        xml_sitemap.append(
+            f"<url><loc>{escape(url)}</loc></url>"
+        )
+
+    xml_sitemap.append("</urlset>")
+
+    response = make_response(
+        "\n".join(xml_sitemap)
+    )
+
+    response.headers["Content-Type"] = (
+        "application/xml; charset=utf-8"
+    )
 
     return response
 
 
-@app.route('/sitemap')
+# ============================================================
+# HTML SITEMAP
+# ============================================================
+
+SITEMAP_HTML = """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Sitemap - Downsnap</title>
+
+<style>
+* {
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+}
+
+body {
+    font-family: 'Poppins', sans-serif;
+    background: #0f172a;
+    color: #fff;
+}
+
+nav {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 20px 8%;
+    background: rgba(255,255,255,0.05);
+    backdrop-filter: blur(10px);
+}
+
+.logo {
+    color: #38bdf8;
+    font-weight: bold;
+    font-size: 22px;
+}
+
+nav ul {
+    display: flex;
+    list-style: none;
+    gap: 20px;
+}
+
+nav a {
+    color: #cbd5f5;
+    text-decoration: none;
+}
+
+nav a:hover {
+    color: #38bdf8;
+}
+
+.header {
+    text-align: center;
+    margin-top: 40px;
+}
+
+.header h1 {
+    font-size: 38px;
+    background: linear-gradient(90deg,#38bdf8,#818cf8);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+}
+
+.container {
+    max-width: 800px;
+    margin: 40px auto;
+    padding: 0 15px;
+}
+
+h2 {
+    margin: 25px 0 10px;
+    color: #94a3b8;
+}
+
+.item {
+    margin: 12px 0;
+}
+
+.item a.link {
+    display: block;
+    width: 100%;
+    background: rgba(255,255,255,0.05);
+    padding: 16px;
+    border-radius: 12px;
+    color: #38bdf8;
+    text-decoration: none;
+    transition: 0.3s ease;
+    box-shadow: 0 5px 20px rgba(0,0,0,0.2);
+}
+
+.item a.link:hover {
+    background: rgba(56,189,248,0.15);
+    transform: translateY(-3px);
+}
+
+footer {
+    text-align: center;
+    margin: 40px 0;
+    color: #64748b;
+}
+
+@media(max-width:600px) {
+    nav {
+        flex-direction: column;
+        gap: 10px;
+    }
+
+    .header h1 {
+        font-size: 28px;
+    }
+}
+</style>
+</head>
+
+<body>
+
+<nav>
+    <div class="logo">Downsnap</div>
+
+    <ul>
+        <li><a href="/">Home</a></li>
+        <li><a href="/about">About</a></li>
+        <li><a href="/contact">Contact</a></li>
+    </ul>
+</nav>
+
+<div class="header">
+    <h1>Downsnap Sitemap</h1>
+</div>
+
+<div class="container">
+
+<h2>Main Pages</h2>
+
+{% for page in pages %}
+<div class="item">
+    <a class="link" href="{{ url_for(page.endpoint) }}">
+        {{ page.name }}
+    </a>
+</div>
+{% endfor %}
+
+<h2>Blogs</h2>
+
+{% for blog in blogs %}
+<div class="item">
+    <a class="link" href="{{ url_for('view_blog', slug=blog['slug']) }}">
+        {{ blog['title'] }}
+    </a>
+</div>
+{% endfor %}
+
+</div>
+
+<footer>
+© 2026 Downsnap. All rights reserved.
+</footer>
+
+</body>
+</html>
+"""
+
+
+@app.route("/sitemap")
 def sitemap():
-    # Static pages to include
+
     pages_list = [
         {"name": "Home", "endpoint": "home"},
         {"name": "About", "endpoint": "about"},
         {"name": "Contact", "endpoint": "contact"},
         {"name": "Terms", "endpoint": "terms"},
         {"name": "Privacy", "endpoint": "privacy"},
-        {"name": "Disclaimer", "endpoint": "disclaimer"},
+        {"name": "Disclaimer", "endpoint": "disclaimer"}
     ]
 
-    # Load blogs from Supabase (fetch both slugs and titles)
     try:
-        response = supabase.table("blogs").select("slug, title").order("date_posted", desc=True).execute()
-        blogs_list = response.data if response.data else []
-    except Exception as e:
-        print("Supabase Error:", e)
+
+        result = (
+            supabase.table("blogs")
+            .select("slug, title")
+            .order("date_posted", desc=True)
+            .execute()
+        )
+
+        blogs_list = result.data or []
+
+    except Exception:
+
+        logger.exception("HTML sitemap loading failed.")
+
         blogs_list = []
 
-    # Pass pages and blogs list to the template
     return render_template_string(
-    SITEMAP_HTML,
-    pages=pages_list,
-    blogs=blogs_list,
-    BASE_URL=BASE_URL
-)
+        SITEMAP_HTML,
+        pages=pages_list,
+        blogs=blogs_list
+    )
 
 
-    
-@app.route('/favicon.ico')
-def favicon():
-    return send_from_directory(app.root_path, 'favicon.ico')
+# ============================================================
+# ERROR HANDLERS
+# ============================================================
 
 @app.errorhandler(404)
-def page_not_found(e):
-    return render_template('404.html'), 404
+def page_not_found(error):
 
-@app.route('/amp')
-def amp_page():
-    return render_template('amp_index.html')
+    return render_template("404.html"), 404
 
-@app.route('/app')
-def app_page():
-    return render_template('app.html')
 
-@app.route('/logo.png')
-def logo():
-    return send_from_directory(app.root_path, 'logo.png')
+@app.errorhandler(413)
+def file_too_large(error):
+
+    return jsonify({
+        "error": "Uploaded file is too large."
+    }), 413
+
+
+# ============================================================
+# APPLICATION START
+# ============================================================
 
 if __name__ == "__main__":
-    app.run(debug=True)
+
+    app.run(
+        host="0.0.0.0",
+        port=int(os.environ.get("PORT", 5000)),
+        debug=os.environ.get("FLASK_DEBUG") == "1"
+    )
